@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photo culling assistant: burst grouping, blur detection and best-frame picks</title>
+<meta name="description" content="A working photo culling demo: 343 frames grouped into bursts, scored for sharpness, exposure and grain, the best frame of each burst picked, every reject explained, picks exported as XMP and CSV.">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+<link rel="preload" href="assets/archivo.woff" as="font" type="font/woff" crossorigin>
+<link rel="preload" href="data/shoot.json" as="fetch" crossorigin>
+<link rel="stylesheet" href="assets/app.css">
+<script type="module" src="assets/app.js"></script>
+</head>
+<body>
+
+<svg width="0" height="0" class="defs" aria-hidden="true" focusable="false">
+  <defs>
+    <filter id="crayon" x="-10%" y="-10%" width="120%" height="120%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.32" numOctaves="3" seed="11" result="grain"/>
+      <feDisplacementMap in="SourceGraphic" in2="grain" scale="2.6" result="rough"/>
+      <feColorMatrix in="grain" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 -9 6.1" result="wax"/>
+      <feComposite in="rough" in2="wax" operator="in"/>
+    </filter>
+    <symbol id="m-keep" viewBox="0 0 120 80" preserveAspectRatio="none"><path d="M23 27C38 9 74 4 95 14c19 9 21 35 4 48-18 13-55 14-74 3C8 55 9 34 27 21 36 14 47 11 58 10"/></symbol>
+    <symbol id="m-reject" viewBox="0 0 120 80" preserveAspectRatio="none"><path d="M17 13c24 15 55 34 88 55M104 11C78 27 45 47 15 69"/></symbol>
+    <symbol id="m-review" viewBox="0 0 120 80"><path d="M44 27c1-14 32-17 33 1 1 13-15 13-16 27M61 68l.6.4"/></symbol>
+    <symbol id="m-star" viewBox="0 0 20 20"><path d="M10 1.6l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L1.5 7.8l5.9-.8z"/></symbol>
+  </defs>
+</svg>
+
+<main>
+<div class="screen">
+<header class="top">
+  <div class="title">
+    <h1>Photo culling assistant</h1>
+    <p id="about">Groups the bursts, picks the best frame of each and says why the rest are rejected.
+      Test shoot: 343 frames made from 96 public-domain photos with known faults, so every verdict can be checked. <a href="#how">How it works and how well</a></p>
+    <p id="about-own" hidden>Your own photos, measured in this browser tab. Nothing is uploaded, and closing the page forgets them.</p>
+  </div>
+  <div class="tools">
+    <button type="button" class="btn" id="own-open" disabled>Try your own photos</button>
+    <button type="button" class="btn solid" id="export-open" disabled>Export picks</button>
+    <input type="file" id="own-files" accept="image/jpeg,image/png,image/webp,image/avif,image/heic,.jpg,.jpeg,.png,.webp" multiple hidden>
+  </div>
+</header>
+
+<section class="app" id="app" aria-label="Review screen" data-start="IMG_4339.jpg">
+  <div class="bar">
+    <div class="strict">
+      <label for="strictness">Strictness <output id="strict-word" for="strictness">balanced</output></label>
+      <input type="range" id="strictness" min="0" max="100" step="1" value="50" list="strict-marks" autocomplete="off">
+      <datalist id="strict-marks"><option value="0"></option><option value="50"></option><option value="100"></option></datalist>
+      <div class="ends" aria-hidden="true"><span>lenient</span><span>strict</span></div>
+    </div>
+    <div class="roll">
+      <div class="tally" id="tally" aria-live="polite"></div>
+      <canvas id="roll" height="34" role="img" aria-label="The whole shoot in capture order, one mark per frame"></canvas>
+      <div class="hint" id="roll-hint"></div>
+    </div>
+  </div>
+
+  <aside class="stacks" aria-label="Groups">
+    <div class="filters" id="filters" role="group" aria-label="Show"></div>
+    <div class="reasons" id="reasons" role="group" aria-label="Reject reason" hidden></div>
+    <div class="list" id="list"></div>
+  </aside>
+
+  <div class="stage" id="stage">
+    <div class="pane" id="pane-a" hidden></div>
+    <div class="pane" id="pane-b"></div>
+    <div class="stage-tools">
+      <p id="stage-hint"></p>
+      <button type="button" id="t-compare" aria-pressed="false">Compare <kbd>C</kbd></button>
+      <button type="button" id="t-zoom" aria-pressed="false">100% <kbd>Z</kbd></button>
+      <button type="button" id="t-focus" aria-pressed="false">Focus map <kbd>F</kbd></button>
+    </div>
+    <div class="drop" id="drop" hidden><p>Drop photos to cull them here.<br>They stay on this device.</p></div>
+    <div class="working" id="working" hidden role="status"></div>
+    <div class="toast" id="toast" role="status" hidden></div>
+  </div>
+
+  <div class="strip" id="strip" aria-label="Frames of this group"></div>
+
+  <aside class="verdict" id="verdict" aria-label="Verdict for this frame"></aside>
+
+  <div class="actions" id="actions">
+    <button type="button" class="step" id="a-prev" aria-label="Previous frame">←</button>
+    <button type="button" class="keep" id="a-pick" aria-pressed="false">Pick <kbd>P</kbd></button>
+    <button type="button" class="also" id="a-keep" aria-pressed="false">Also keep <kbd>K</kbd></button>
+    <button type="button" class="reject" id="a-reject" aria-pressed="false">Reject <kbd>X</kbd></button>
+    <button type="button" class="undo" id="a-undo" disabled>Undo <kbd>U</kbd></button>
+    <button type="button" class="step" id="a-next" aria-label="Next frame">→</button>
+  </div>
+  <noscript><p class="noscript">The review screen needs JavaScript: it runs in your browser and sends nothing anywhere. The measured results and the photo credits are below.</p></noscript>
+</section>
+</div>
+
+<div class="doc">
+
+<section class="how" id="how">
+  <div class="intro">
+    <h2>One burst, worked through</h2>
+    <p>Every frame gets numbers first. The verdict only appears once a frame has been set against the others of its burst.</p>
+  </div>
+  <div class="worked" id="worked"></div>
+  <ol class="steps">
+    <li><h3>Measure</h3><p>How wide the edges are, tile by tile on a grid, so a sharp bird on a soft background counts as sharp. Whether the blur has a direction. How much is blown out or blocked up, how much grain there is, whether the horizon is level.</p></li>
+    <li><h3>Group</h3><p>Frames that look alike and were taken close together form one group. Three picture fingerprints say how alike two frames are; the time between them says how alike they have to be.</p></li>
+    <li><h3>Compare</h3><p>Inside a group, each frame is set against the sharpest one with normal exposure and no extra grain. That takes the scene out of it: a foggy hillside is not called soft, because its neighbours are just as soft.</p></li>
+    <li><h3>Decide</h3><p>A clear defect is a reject, a borderline one is left to you, the best of the group is the pick. Frames just as good as the pick are left to you too, unless you set it to strict: then one frame wins. The strictness setting moves every threshold at once, and your own P and X always win.</p></li>
+    <li><h3>Export</h3><p>Stars and colour labels as XMP sidecars for raw files, or written into copies of your JPEG files without touching the picture. A CSV lists every score and reason.</p></li>
+  </ol>
+</section>
+
+<section class="results" id="results">
+  <div class="intro">
+    <h2>What it finds, measured</h2>
+    <p>The shoot is synthetic: 343 frames made from 96 public-domain photos, with blur, wrong exposure or grain added on purpose, so the fault of every frame is known. Two bursts each mix two photos of the same bird, which is why 96 photos make 94 groups.</p>
+    <p>The thresholds were fitted on 52 of the photos. The table shows the other 44: 158 frames in 44 scenes, 35 of them bursts, at strictness&nbsp;50. That split was not drawn at random: the photos on hand while the tool was written all went to the fitting half, so the test has only 1 of the 18 bird photos. Fitting and testing were therefore repeated on 20 random splits. Real shoots will be harder.</p>
+  </div>
+  <table class="figures">
+    <thead><tr><th scope="col">Question</th><th scope="col">Result</th><th scope="col">On 20 random splits</th><th scope="col">In detail</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Is the pick the clean frame of its burst?</th><td><b>35 of 35</b></td><td class="splits" data-label="Random splits:">97–100% <span>667 of 674 bursts</span></td><td>The usual shortcut, the highest Laplacian variance, gets 14; chance would be 8.7. Over the whole shoot 73 of 73, which includes the photos used for fitting</td></tr>
+      <tr><th scope="row">Are frames grouped with the right scene?</th><td><b>44 of 44</b></td><td class="splits" data-label="Random splits:">95–100%</td><td>Pairwise F1 1.00 (0.95–1.00 on the random splits). By capture time alone 0.81, by picture alone 0.97</td></tr>
+      <tr><th scope="row">Is blur found?</th><td><b>74 of 75</b></td><td class="splits" data-label="Random splits:">99–100%</td><td>Recall 99%, precision 97% (96–100% on the random splits): 2 of 76 blur flags were wrong</td></tr>
+      <tr><th scope="row">Is wrong exposure found?</th><td><b>43 of 43</b></td><td class="splits" data-label="Random splits:">100%</td><td>Recall 100%, precision 100% (95–100% on the random splits)</td></tr>
+      <tr><th scope="row">Is heavy grain found?</th><td><b>30 of 35</b></td><td class="splits" data-label="Random splits:">64–91%</td><td>Recall 86%, precision 100% (88–100% on the random splits). Fine texture hides it</td></tr>
+      <tr><th scope="row">Are good frames thrown away?</th><td><b>0 of 39</b></td><td class="splits" data-label="Random splits:">at most 1</td><td>Sent to “needs a look”: 1</td></tr>
+      <tr><th scope="row">Do bad frames slip through?</th><td><b>2 of 119</b></td><td class="splits" data-label="Random splits:">at most 2</td><td>Sent to “needs a look”: 2. Both kept ones are single photos</td></tr>
+      <tr><th scope="row">And if most frames of a burst are good? <small>35 extra bursts: 4 good frames, one soft</small></th><td colspan="2"><b>35 of 35</b> soft frames rejected <small>71% of the good ones need a look</small></td><td>100 of 140 good frames go to “needs a look”, because they are as good as the pick: the choice is yours. 5 are rejected as near-duplicates. At strictness 100 one frame wins in 33 of the 35 bursts</td></tr>
+      <tr><th scope="row">How long does it take?</th><td colspan="2"><b>0.18 s per photo</b></td><td>343 photos in 61 s with 2 processes on a 2-core server, JPEG files of 1600&nbsp;px. Files of 24 megapixels take 0.24&nbsp;s each</td></tr>
+    </tbody>
+  </table>
+
+  <div class="charts">
+    <figure class="chart span" id="c-small">
+      <figcaption><h3>How small a defect does it still see?</h3>
+      <p>35 test scenes, one defect at a time, in pixels of a 1600-px frame. Motion blur of 3 px is found in 97% of them, defocus of 1 px in only 23%. The shoot above uses stronger defects, from the dashed line upwards.</p></figcaption>
+      <div class="plots"></div>
+    </figure>
+    <figure class="chart" id="c-alone">
+      <figcaption><h3>Why it compares frames instead of judging them one by one</h3>
+      <p>Share of the defects found in the same 158 test frames, first judged inside their group, then each on its own.</p></figcaption>
+      <div class="plots"></div>
+    </figure>
+    <figure class="chart" id="c-sweep">
+      <figcaption><h3>What the strictness setting trades</h3>
+      <p>All 343 frames. A lenient setting lets defective frames into the keepers; a strict one sends more good frames to “needs a look”.</p></figcaption>
+      <div class="plots"></div>
+    </figure>
+  </div>
+</section>
+
+<section class="limits" id="limits">
+  <h2>What it does not do</h2>
+  <div class="cols">
+    <div><h3>Faces and eyes</h3><p>It does not see faces, closed eyes or expressions. No face model is part of this build, and there are no recognisable people in the test photos, only a few tiny figures in two of them. A wedding or portrait shoot needs that added.</p></div>
+    <div><h3>Real-life bursts</h3><p>The defects here are synthetic: one clean frame per burst, the others made worse on purpose. In a real burst the differences are subtler and several frames are often good, so expect lower figures and more frames that need a look until the thresholds are fitted to your shoot.</p></div>
+    <div><h3>Single photos</h3><p>Without a neighbour to compare with, only 60% of the blurred frames are found. Odd exposure can be intended, so in a single photo it asks for a look and never rejects.</p></div>
+    <div><h3>Taste</h3><p>It judges technique: sharpness, exposure, grain, a level horizon. It has no opinion about the moment, the light or the composition. When two frames are equally good it says so and leaves the choice to you.</p></div>
+  </div>
+  <h2>What a real shoot would need</h2>
+  <div class="cols">
+    <div><h3>Faces and eyes</h3><p>For weddings and portraits a face model would have to be added: where the faces are, whether the eyes are open, how sharp each face is. Its findings would join the same list of reasons (“eyes closed”) and the same review screen, and a blink would cost a frame the pick. None of that exists in this build.</p></div>
+    <div><h3>Raw files</h3><p>The measures need a picture of 1600 px. Most cameras store a preview of that size or larger inside the raw file, so nothing has to be developed first.</p></div>
+    <div><h3>Your own standard</h3><p>The thresholds would be refitted on a shoot you have already culled by hand, with a list of every frame on which the tool and you disagree.</p></div>
+    <div><h3>Your own workflow</h3><p>It runs as a command on a folder today. The same functions can sit behind an upload page, a watched folder or a plugin of the photo editor.</p></div>
+  </div>
+</section>
+
+<section class="credits" id="credits">
+  <h2>Photo credits</h2>
+  <p>96 photos from Wikimedia Commons, all released under CC0 (public domain dedication). Each was cropped, shifted and turned a little, and most frames were blurred, brightened, darkened or given grain for this test. The changed versions say nothing about the quality of the originals.</p>
+  <details><summary>Show all 96 photos with source, author and licence</summary>
+  <ul>
+<li><a href="https://commons.wikimedia.org/wiki/File:Brougham_Castle.jpg" rel="noopener">Brougham Castle</a> <span>Michael D Beckwith, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Burana_Tower,_Kyrgyzstan.jpg" rel="noopener">Burana Tower, Kyrgyzstan</a> <span>Bernard Gagnon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Castle_of_Barletta_01.jpg" rel="noopener">Castle of Barletta 01</a> <span>Bernard Gagnon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Castle_of_Barletta_03.jpg" rel="noopener">Castle of Barletta 03</a> <span>Bernard Gagnon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Castle_of_Otranto_03.jpg" rel="noopener">Castle of Otranto 03</a> <span>Bernard Gagnon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Church_of_the_Holy_Apostles_back_ancient_agora_Athens.jpg" rel="noopener">Church of the Holy Apostles back ancient agora Athens</a> <span>Jebulon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Isolated_white_house_in_dry_grassland_at_Las_Hern%C3%A1ndez,_Margarita_Island,_Venezuela.jpg" rel="noopener">Isolated white house in dry grassland at Las Hernández, Margarita Island, Venezuela</a> <span>Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Remaining_wall_of_the_ruined_abbey_church,_Affligem_Abbey,_Affligem,_2026.jpg" rel="noopener">Remaining wall of the ruined abbey church, Affligem Abbey, Affligem, 2026</a> <span>DimiTalen, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Saint_Mary%27s-of-the-Rock_Church_(Saint_Marys,_Indiana)_-_exterior.jpg" rel="noopener">Saint Mary&#x27;s-of-the-Rock Church (Saint Marys, Indiana) - exterior</a> <span>Nheyob, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Tour_Saint-Nicolas_La_Rochelle_ao%C3%BBt_2015_Charente-Maritime.jpg" rel="noopener">Tour Saint-Nicolas La Rochelle août 2015 Charente-Maritime</a> <span>Jebulon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Windmill_Symi.jpg" rel="noopener">Windmill Symi</a> <span>Jebulon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:African_fish_eagle_(Haliaeetus_vocifer)_at_lake_Nakuro.jpg" rel="noopener">African fish eagle (Haliaeetus vocifer) at lake Nakuro</a> <span>Hobbyfotowiki, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Audouin%27s_gull_(Ichthyaetus_audouinii).jpg" rel="noopener">Audouin&#x27;s gull (Ichthyaetus audouinii)</a> <span>Hobbyfotowiki, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Bare-throated_tiger_heron_(Tigrisoma_mexicanum),_Costa_Rica.jpg" rel="noopener">Bare-throated tiger heron (Tigrisoma mexicanum), Costa Rica</a> <span>Hobbyfotowiki, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Brent_goose_(Branta_bernicla)_taking_off.jpg" rel="noopener">Brent goose (Branta bernicla) taking off</a> <span>Hobbyfotowiki, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Eurasian_eagle-owl,_Almaty_01.jpg" rel="noopener">Eurasian eagle-owl, Almaty 01</a> <span>Bgag, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Eurasian_eagle-owl,_Almaty_02.jpg" rel="noopener">Eurasian eagle-owl, Almaty 02</a> <span>Bgag, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Graureiher_(Mai_2025)_1.jpg" rel="noopener">Graureiher (Mai 2025) 1</a> <span>Romzig, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Graureiher_(Mai_2025)_2.jpg" rel="noopener">Graureiher (Mai 2025) 2</a> <span>Romzig, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Green_heron_in_Costa_Rica.jpg" rel="noopener">Green heron in Costa Rica</a> <span>Bernard Gagnon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Greylag_goose_(Anser_anser).jpg" rel="noopener">Greylag goose (Anser anser)</a> <span>Hobbyfotowiki, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:House_sparrow_(Passer_domesticus),_Amrum.jpg" rel="noopener">House sparrow (Passer domesticus), Amrum</a> <span>Hobbyfotowiki, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Lesser_black-backed_gull_(Larus_fuscus).jpg" rel="noopener">Lesser black-backed gull (Larus fuscus)</a> <span>Hobbyfotowiki, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Little_owl_(Athene_noctua),.jpg" rel="noopener">Little owl (Athene noctua),</a> <span>Hobbyfotowiki, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Phoenicopterus_ruber_in_S%C3%A3o_Paulo_Zoo.jpg" rel="noopener">Phoenicopterus ruber in São Paulo Zoo</a> <span>Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Ringed_plover_(Charadrius_hiaticula).jpg" rel="noopener">Ringed plover (Charadrius hiaticula)</a> <span>Hobbyfotowiki, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Secretary_bird_(Sagittarius_serpentarius),_Buffalo_Springs_National_Reserve.jpg" rel="noopener">Secretary bird (Sagittarius serpentarius), Buffalo Springs National Reserve</a> <span>Hobbyfotowiki, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Tawny_eagle_(Aquila_rapax).jpg" rel="noopener">Tawny eagle (Aquila rapax)</a> <span>Hobbyfotowiki, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:The_dunnock_(Prunella_modularis).jpg" rel="noopener">The dunnock (Prunella modularis)</a> <span>Hobbyfotowiki, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Bombus_impatiens_on_Zinnia_elegans_at_Jardin_botanique_Roger-Van_den_Hende.jpg" rel="noopener">Bombus impatiens on Zinnia elegans at Jardin botanique Roger-Van den Hende</a> <span>Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Cosmos_bipinnatus_(flowers)_01.jpg" rel="noopener">Cosmos bipinnatus (flowers) 01</a> <span>Kryesmin, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Mooring_ring_Rivedoux,_R%C3%A9_island,_Charente-Maritime,_France.jpg" rel="noopener">Mooring ring Rivedoux, Ré island, Charente-Maritime, France</a> <span>Jebulon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Nymphaea_alba,_Alhambra,_Granada,_Spain.jpg" rel="noopener">Nymphaea alba, Alhambra, Granada, Spain</a> <span>Jebulon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Opferkerzen_in_Sand.jpg" rel="noopener">Opferkerzen in Sand</a> <span>Marco Almbauer, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Religious_candles,_Aachen,_Germany.jpg" rel="noopener">Religious candles, Aachen, Germany</a> <span>Jebulon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Wood_sorrel_after_rain.jpg" rel="noopener">Wood sorrel after rain</a> <span>W.carter, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Yellow_hawkweed_flowers_in_G%C3%A5seberg.jpg" rel="noopener">Yellow hawkweed flowers in Gåseberg</a> <span>W.carter, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:A_cup_of_Assam_Tea_with_lemon.jpg" rel="noopener">A cup of Assam Tea with lemon</a> <span>Nayan j Nath, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:B%C3%BBche_de_No%C3%ABl_chocolat_framboise_maison.jpg" rel="noopener">Bûche de Noël chocolat framboise maison</a> <span>Jebulon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Daigaku-imo_001.jpg" rel="noopener">Daigaku-imo 001</a> <span>Ocdp, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Des_macarons_de_chez_Bouillet_(mars_2023).jpg" rel="noopener">Des macarons de chez Bouillet (mars 2023)</a> <span>Benoît Prieur, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Dorayaki_004.jpg" rel="noopener">Dorayaki 004</a> <span>Ocdp, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Espresso_Coffee_01.jpg" rel="noopener">Espresso Coffee 01</a> <span>Jubair1985, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Fruits_set.jpg" rel="noopener">Fruits set</a> <span>Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Japan1170-Tea-set.jpg" rel="noopener">Japan1170-Tea-set</a> <span>Ermell, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Punica_granatum_fruit_Grenade.jpg" rel="noopener">Punica granatum fruit Grenade</a> <span>Jebulon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Une_tartiflette_sortie_du_four.jpg" rel="noopener">Une tartiflette sortie du four</a> <span>Benoît Prieur, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Beech_and_ferns_in_Gullmarsskogen.jpg" rel="noopener">Beech and ferns in Gullmarsskogen</a> <span>W.carter, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Camel_at_Khongoryn_Els_01.jpg" rel="noopener">Camel at Khongoryn Els 01</a> <span>Bernard Gagnon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Champ_sur_l%27%C3%AEle_d%27Orl%C3%A9ans.jpg" rel="noopener">Champ sur l&#x27;île d&#x27;Orléans</a> <span>Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Coast_line_from_Pointe_du_Hoc.jpg" rel="noopener">Coast line from Pointe du Hoc</a> <span>Jebulon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Fishing_hut_by_Brofjorden_at_Loddebo.jpg" rel="noopener">Fishing hut by Brofjorden at Loddebo</a> <span>W.carter, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Gremyakha_River,_Tersky_coast_of_the_White_Sea.jpg" rel="noopener">Gremyakha River, Tersky coast of the White Sea</a> <span>Vsatinet, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Jacques-Cartier_River_at_dusk_between_forested_slopes.jpg" rel="noopener">Jacques-Cartier River at dusk between forested slopes</a> <span>Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Jetty_with_steps_at_Loddebo_side_view.jpg" rel="noopener">Jetty with steps at Loddebo side view</a> <span>W.carter, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Juan_Griego_Sunset.jpg" rel="noopener">Juan Griego Sunset</a> <span>Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Khongoryn_Els_05.jpg" rel="noopener">Khongoryn Els 05</a> <span>Bernard Gagnon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Lake_Kh%C3%B6vsg%C3%B6l,_Mongolia.jpg" rel="noopener">Lake Khövsgöl, Mongolia</a> <span>Bernard Gagnon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Main_Range_Track,_Kosciuszko_National_Park_35.jpg" rel="noopener">Main Range Track, Kosciuszko National Park 35</a> <span>Dhx1, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Rocks_in_sea_Crete.jpg" rel="noopener">Rocks in sea Crete</a> <span>Jebulon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Spruce_forest_at_Holma.jpg" rel="noopener">Spruce forest at Holma</a> <span>W.carter, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Storglaci%C3%A4ren_with_Kebnekaise_behind_2022-08-25_18.jpg" rel="noopener">Storglaciären with Kebnekaise behind 2022-08-25 18</a> <span>Leonhard Lenz, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Terkhiin_Tsagaan_Lake_01.jpg" rel="noopener">Terkhiin Tsagaan Lake 01</a> <span>Bernard Gagnon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Terkhiin_Tsagaan_Lake_04.jpg" rel="noopener">Terkhiin Tsagaan Lake 04</a> <span>Bernard Gagnon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Tian_Shan_in_Kyrgyzstan_02.jpg" rel="noopener">Tian Shan in Kyrgyzstan 02</a> <span>Bgag, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:U-shaped_valley_of_the_Jacques-Cartier_River.jpg" rel="noopener">U-shaped valley of the Jacques-Cartier River</a> <span>Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Ulaan_Tsutgalan_Waterfall.jpg" rel="noopener">Ulaan Tsutgalan Waterfall</a> <span>Bernard Gagnon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Zorge_(September_2025)_1.jpg" rel="noopener">Zorge (September 2025) 1</a> <span>Romzig, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Zorge_(September_2025)_2.jpg" rel="noopener">Zorge (September 2025) 2</a> <span>Romzig, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:20181208_Blue_Impulse_Kawasaki_T-4_landing_Naha_Air_Show_2018-37.jpg" rel="noopener">20181208 Blue Impulse Kawasaki T-4 landing Naha Air Show 2018-37</a> <span>Balon Greyjoy, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:20181208_JMSDF_Lockheed_P-3_Orion_landing_Naha_Air_Show_2018-11.jpg" rel="noopener">20181208 JMSDF Lockheed P-3 Orion landing Naha Air Show 2018-11</a> <span>Balon Greyjoy, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:20181208_JMSDF_Lockheed_P-3_Orion_landing_Naha_Air_Show_2018-43.jpg" rel="noopener">20181208 JMSDF Lockheed P-3 Orion landing Naha Air Show 2018-43</a> <span>Balon Greyjoy, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Fishing_boats,_morning,_Beach,_Rincon_de_la_Victoria,_Andalusia,_Spain.jpg" rel="noopener">Fishing boats, morning, Beach, Rincon de la Victoria, Andalusia, Spain</a> <span>Jebulon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Muldenstein_Dampfspeicherlokomotive_(Juli_2026)_3.jpg" rel="noopener">Muldenstein Dampfspeicherlokomotive (Juli 2026) 3</a> <span>Romzig, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Muldenstein_Dampfspeicherlokomotive_(Juli_2026)_4.jpg" rel="noopener">Muldenstein Dampfspeicherlokomotive (Juli 2026) 4</a> <span>Romzig, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Orange_boat_Eretria_Euboea_Greece.jpg" rel="noopener">Orange boat Eretria Euboea Greece</a> <span>Jebulon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Un_tracteur_MTZ-80_dans_la_province_de_Syunik_en_Arm%C3%A9nie_en_juillet_2017.jpg" rel="noopener">Un tracteur MTZ-80 dans la province de Syunik en Arménie en juillet 2017</a> <span>Benoît Prieur, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Vergue,_poulies,_cordages_Hermione_Rochefort_sur_Mer.jpg" rel="noopener">Vergue, poulies, cordages Hermione Rochefort sur Mer</a> <span>Jebulon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:%D0%A7%D0%B5%D0%BB%D1%8F%D0%B1%D0%B8%D0%BD%D1%81%D0%BA_2026._%D0%A2%D1%80%D0%B0%D0%BA%D1%82%D0%BE%D1%80_%D0%A1-60.jpg" rel="noopener">Челябинск 2026. Трактор С-60</a> <span>Vsatinet, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:%D0%AD%D0%BB%D0%B5%D0%BA%D1%82%D1%80%D0%BE%D0%B2%D0%BE%D0%B7_%D0%92%D0%9B22%D0%BC-2026_(VL22m-2026_electric_locomotive).jpg" rel="noopener">Электровоз ВЛ22м-2026 (VL22m-2026 electric locomotive)</a> <span>Novoklimov, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Bee_on_a_red_dahlia,_Jardin_botanique_Roger-Van_den_Hende.jpg" rel="noopener">Bee on a red dahlia, Jardin botanique Roger-Van den Hende</a> <span>Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Chat_dans_les_herbes,_Lotissement_Chante_Pie_(Beynost)_ao%C3%BBt_2019.jpg" rel="noopener">Chat dans les herbes, Lotissement Chante Pie (Beynost) août 2019</a> <span>Benoît Prieur, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Distelfalter_(Juni_2026)_2.jpg" rel="noopener">Distelfalter (Juni 2026) 2</a> <span>Romzig, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Eastern_tiger_swallowtail_butterfly_on_rhododendron_flowers,_May_2025.jpg" rel="noopener">Eastern tiger swallowtail butterfly on rhododendron flowers, May 2025</a> <span>Peter Cooper Jr., <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Echinacea_purpurea_%27Bravado%27_in_the_Jardin_botanique_Roger-Van_den_Hende_2.jpg" rel="noopener">Echinacea purpurea &#x27;Bravado&#x27; in the Jardin botanique Roger-Van den Hende 2</a> <span>Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Hauskatze_(Juni_2026).jpg" rel="noopener">Hauskatze (Juni 2026)</a> <span>Romzig, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Honigbiene_(Oktober_2023).jpg" rel="noopener">Honigbiene (Oktober 2023)</a> <span>Romzig, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Horse_in_Kh%C3%B6vsg%C3%B6l.jpg" rel="noopener">Horse in Khövsgöl</a> <span>Bernard Gagnon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Horses_in_Kh%C3%B6vsg%C3%B6l_01.jpg" rel="noopener">Horses in Khövsgöl 01</a> <span>Bernard Gagnon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Horses_in_Kh%C3%B6vsg%C3%B6l_03.jpg" rel="noopener">Horses in Khövsgöl 03</a> <span>Bernard Gagnon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Red-eyed_tree_frog_in_Costa_Rica_01.jpg" rel="noopener">Red-eyed tree frog in Costa Rica 01</a> <span>Bernard Gagnon, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Sciurus_carolinensis_(black_morph)_on_a_rock,_Jardin_universitaire_Roger-Van_den_Hende,_Quebec_City.jpg" rel="noopener">Sciurus carolinensis (black morph) on a rock, Jardin universitaire Roger-Van den Hende, Quebec City</a> <span>Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Sciurus_carolinensis_(gray_morph)_on_a_rock,_Jardin_universitaire_Roger-Van_den_Hende,_Quebec_City.jpg" rel="noopener">Sciurus carolinensis (gray morph) on a rock, Jardin universitaire Roger-Van den Hende, Quebec City</a> <span>Wilfredo Rodríguez (Wilfredor), <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Sheep_lounging_in_the_shade_of_a_tree_at_R%C3%B6e_Castle.jpg" rel="noopener">Sheep lounging in the shade of a tree at Röe Castle</a> <span>W.carter, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Teichfrosch_(Juni_2024).jpg" rel="noopener">Teichfrosch (Juni 2024)</a> <span>Romzig, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+<li><a href="https://commons.wikimedia.org/wiki/File:Zauneidechse_(April_2025)_2.jpg" rel="noopener">Zauneidechse (April 2025) 2</a> <span>Romzig, <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.en" rel="noopener license">CC0</a></span></li>
+  </ul></details>
+  <p class="fine">Typeface: Archivo, <a href="assets/archivo-OFL.txt">SIL Open Font License 1.1</a>. This page sets no cookies, loads nothing from other sites and sends nothing.</p>
+</section>
+
+</div>
+</main>
+
+<dialog id="export" aria-labelledby="export-title"></dialog>
+<dialog id="own" aria-labelledby="own-title">
+  <form method="dialog">
+    <h2 id="own-title">Try your own photos</h2>
+    <p>Choose a few bursts, up to 300 photos. They are measured in this browser tab by a JavaScript port of the same pipeline and stay on this device: nothing is uploaded, and closing the page forgets them.</p>
+    <ul>
+      <li>JPEG, PNG or WebP. For raw files, use the JPEGs your camera or editor exports.</li>
+      <li>Bursts are found by capture time, so files straight from the camera work best.</li>
+      <li>No face or closed-eye detection: portraits are judged on sharpness, exposure and grain only.</li>
+      <li>Export then offers copies of your JPEGs with the stars and labels written inside.</li>
+    </ul>
+    <div class="row"><button type="submit" value="cancel" class="btn">Cancel</button><button type="button" class="btn solid" id="own-choose">Choose photos</button></div>
+  </form>
+</dialog>
+</body>
+</html>
